@@ -1,15 +1,10 @@
 // @ts-nocheck -- imported School Hub source, kept as-is
 import { db, error, json, requireAuth } from '@/server/appdeploy-sdk';
 import { authorize, authorizeRecord, hasSchoolScope, tenantAccessFromRequest, tenantTable } from './platform';
+import { tenantRepository } from './repository';
 type Row = Record<string, any>;
 async function listTenantRows(tenantId: string, table: string, maximum = 2000): Promise<{ items: Row[]; truncated: boolean }> {
-  const items: Row[] = []; let nextToken: string | undefined;
-  do {
-    const page = await db.list<Row>(tenantTable(table, tenantId), { limit: 100, ...(nextToken ? { nextToken } : {}) });
-    for (const row of page.items) if (row?.tenantId === tenantId) items.push(row);
-    nextToken = page.nextToken || undefined;
-  } while (nextToken && items.length < maximum);
-  return { items: items.slice(0, maximum), truncated: Boolean(nextToken) };
+  return tenantRepository(tenantId, table).scan(maximum);
 }
 async function visibleRows(tenantId: string, membership: Row, table: string, resource: string) {
   const page = await listTenantRows(tenantId, table); const items: Row[] = [];

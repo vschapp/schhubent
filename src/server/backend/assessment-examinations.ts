@@ -6,6 +6,8 @@ import {
 } from './platform';
 import { activeSchool, academicRecord, validDate } from './academic-operations';
 
+import { pageSize, cleanText } from '@/server/database-contracts';
+import { tenantRepository } from './repository';
 const validId = isValidRecordId;
 const now = () => new Date().toISOString();
 const TYPES = ['class_test', 'assignment', 'project', 'practical', 'quiz', 'continuous_assessment', 'mock', 'other'];
@@ -21,22 +23,11 @@ async function access(ctx: any) {
     ? { tenantId: result.tenantId, membership: result.membership, response: null }
     : { tenantId: '', membership: null, response: result.response };
 }
-function pageSize(value: unknown) {
-  const n = value === undefined ? 50 : Number(value);
-  return Number.isInteger(n) && n >= 1 && n <= 100 ? n : null;
-}
-function cleanText(value: unknown, max: number) {
-  if (typeof value !== 'string') return null;
-  const v = value.trim();
-  return v.length > 0 && v.length <= max ? v : null;
-}
 function validScore(value: unknown) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 async function completeBoundedList(table: string, tenantId: string) {
-  const page = await db.list<Record<string, any>>(tenantTable(table, tenantId), { limit: 1000 });
-  if (page.nextToken) throw new Error('This integrity check exceeds the supported bounded page. The operation was stopped safely; use a narrower indexed query before retrying.');
-  return page.items.filter(x => x.tenantId === tenantId);
+  return tenantRepository(tenantId, table).complete();
 }
 function gradeBandsValid(bands: any[]) {
   if (!Array.isArray(bands) || bands.length < 1 || bands.length > 20) return false;

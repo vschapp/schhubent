@@ -2,6 +2,8 @@
 // Compatibility layer: implements the AppDeploy SDK surface used by the imported
 // backend on top of Supabase (document table + app_transact RPC + Storage + Auth).
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
+import { AppDatabaseError, databaseErrorCode, paginationOffset, validateOperations } from './database-contracts';
+export { AppDatabaseError, isAppDatabaseError } from './database-contracts';
 
 export type ApiResult = { __apiResult: true; status: number; body: unknown };
 export type RouterMiddleware = (ctx: any) => Promise<ApiResult | void | undefined> | ApiResult | void | undefined;
@@ -11,17 +13,6 @@ export function json(body: unknown, status = 200): ApiResult {
 }
 export function error(message: string, status = 400): ApiResult {
   return json({ error: message }, status);
-}
-
-export class AppDatabaseError extends Error {
-  code: string;
-  constructor(code: string, message?: string) {
-    super(message || code);
-    this.code = code;
-  }
-}
-export function isAppDatabaseError(e: unknown): e is AppDatabaseError {
-  return e instanceof AppDatabaseError;
 }
 
 const db_ = () => supabaseAdmin as any;
@@ -36,11 +27,11 @@ type Op = { op: "add" | "update" | "delete"; collection: string; items: unknown[
 
 async function runOps(ops: Op[]) {
   if (!ops.length) return;
+  validateOperations(ops);
   const { error: e } = await db_().rpc("app_transact", { ops });
   if (e) {
     const msg = String(e.message || "");
-    const code = ["AppDatabaseDuplicateId", "AppDatabaseConditionFailed"].find((c) => msg.includes(c));
-    throw new AppDatabaseError(code || "AppDatabaseUnknownOutcome", msg);
+    throw new AppDatabaseError(databaseErrorCode(e), msg);
   }
 }
 
@@ -76,24 +67,33 @@ export const db = {
   async get<T = any>(collection: string, ids: string[], _o?: unknown): Promise<(T | undefined)[]> {
     const list = ids.map(String).filter(Boolean);
     if (!list.length) return ids.map(() => undefined);
-    const { data, error: e } = await db_().from("app_documents").select("id,data").eq("collection", collection).in("id", list);
-    if (e) throw new AppDatabaseError("AppDatabaseUnknownOutcome", e.message);
-    const map = new Map((data || []).map((r: any) => [r.id, r.data]));
+    const map = new Map();
+    for (let offset = 0; offset < list.length; offset += 500) {
+      const { data, error: e } = await db_().from("app_documents").select("id,data").eq("collection", collection).in("id", list.slice(offset, offset + 500));
+      if (e) throw new AppDatabaseError(databaseErrorCode(e), e.message);
+      for (const row of data || []) map.set(row.id, row.data);
+    }
     return ids.map((id) => map.get(String(id)) as T | undefined);
   },
   async list<T = any>(collection: string, options: { limit?: number; nextToken?: string } = {}) {
     const limit = Math.min(Math.max(Number(options.limit) || 100, 1), 1000);
-    const offset = options.nextToken ? Math.max(0, Number(atob(String(options.nextToken))) || 0) : 0;
+    const offset = paginationOffset(options.nextToken);
     const { data, error: e } = await db_()
       .from("app_documents")
       .select("data")
       .eq("collection", collection)
       .order("created_at", { ascending: true })
       .order("id", { ascending: true })
-      .range(offset, offset + limit);
-    if (e) throw new AppDatabaseError("AppDatabaseUnknownOutcome", e.message);
+      .range(offset, offset + limit - 1);
+    if (e) throw new AppDatabaseError(databaseErrorCode(e), e.message);
     const rows = (data || []).map((r: any) => r.data as T);
-    const more = rows.length > limit;
+    let more = false;
+    if (rows.length === limit) {
+      const { data: lookahead, error: lookaheadError } = await db_().from("app_documents").select("id").eq("collection", collection)
+        .order("created_at", { ascending: true }).order("id", { ascending: true }).range(offset + limit, offset + limit);
+      if (lookaheadError) throw new AppDatabaseError(databaseErrorCode(lookaheadError), lookaheadError.message);
+      more = Boolean(lookahead?.length);
+    }
     return { items: rows.slice(0, limit), nextToken: more ? btoa(String(offset + limit)) : undefined };
   },
 };
@@ -161,7 +161,7 @@ export function router(routes: Record<string, RouterMiddleware[]>) {
       if (ok && s > score) { match = { r, params }; score = s; }
     }
     const send = (res: ApiResult) =>
-      new Response(JSON.stringify(res.body ?? null), { status: res.status, headers: { "content-type": "application/json" } });
+      new Response(res.status === 204 ? null : JSON.stringify(res.body ?? null), { status: res.status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
     if (!match) return send(error("Not found", 404));
     const headers: Record<string, string> = {};
     request.headers.forEach((v, k) => (headers[k] = v));

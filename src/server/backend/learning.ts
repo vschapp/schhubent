@@ -6,17 +6,11 @@ import {
 } from './platform';
 import { activeSchool, academicRecord } from './academic-operations';
 
+import { pageSize, cleanText, validDate } from '@/server/database-contracts';
+import { tenantRepository } from './repository';
 const validId = isValidRecordId;
 const now = () => new Date().toISOString();
-const pageSize = (value: unknown) => {
-  const n = value === undefined ? 50 : Number(value);
-  return Number.isInteger(n) && n >= 1 && n <= 100 ? n : null;
-};
-const cleanText = (value: unknown, max: number) => {
-  if (typeof value !== 'string') return null;
-  const text = value.trim();
-  return text.length > 0 && text.length <= max ? text : null;
-};
+
 async function access(ctx: any) {
   const result = await tenantAccessFromRequest(ctx, {
     allowBodyFallback: false, requireTenantId: true, maxTenantLength: 128,
@@ -28,9 +22,7 @@ async function access(ctx: any) {
     : { tenantId: '', membership: null, response: result.response };
 }
 async function completeList(table: string, tenantId: string) {
-  const page = await db.list<Record<string, any>>(tenantTable(table, tenantId), { limit: 1000 });
-  if (page.nextToken) throw new Error('This integrity check exceeds the supported bounded page. Narrow the query before retrying.');
-  return page.items.filter(item => item.tenantId === tenantId);
+  return tenantRepository(tenantId, table).complete();
 }
 async function validateTeachingContext(tenantId: string, input: any, teacherUserId: string) {
   if (!(await activeSchool(tenantId, input.schoolId))) return false;
@@ -90,7 +82,7 @@ export const learningRoutes = {
       const content = b.content == null ? '' : (typeof b.content === 'string' && b.content.length <= 12000 ? b.content.trim() : null);
       if (![b.schoolId,b.classId,b.subjectId,b.academicYearId].every(validId) ||
         (b.sectionId != null && !validId(b.sectionId)) || (b.termId != null && !validId(b.termId)) ||
-        !title || !objectives || content === null || (b.plannedFor != null && (typeof b.plannedFor !== 'string' || !/^\\d{4}-\\d{2}-\\d{2}$/.test(b.plannedFor)))) return error('Lesson details or academic references are invalid.', 400);
+        !title || !objectives || content === null || (b.plannedFor != null && !validDate(b.plannedFor))) return error('Lesson details or academic references are invalid.', 400);
       const input = { schoolId:b.schoolId, classId:b.classId, sectionId:b.sectionId || null, subjectId:b.subjectId, academicYearId:b.academicYearId, termId:b.termId || null };
       if (!hasSchoolScope(a.membership, input.schoolId) || !(await validateTeachingContext(a.tenantId, input, ctx.user.userId))) return error('An active teaching assignment and compatible academic references are required.', 409);
       if (!(await authorize(a.tenantId, a.membership, 'lesson', 'create', input))) return error('Permission denied for lesson planning.', 403);

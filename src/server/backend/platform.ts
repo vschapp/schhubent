@@ -1,5 +1,8 @@
 // @ts-nocheck -- imported School Hub source, kept as-is
 import { db, error, isAppDatabaseError, json, requireAuth, router } from '@/server/appdeploy-sdk';
+import { DATABASE_FAILURES, safePart, isRecord, isValidRecordId, tenantTable } from '@/server/database-contracts';
+import { tenantRepository } from './repository';
+export { isRecord, isValidRecordId, tenantTable } from '@/server/database-contracts';
 
 type ConfigDefinition = {
   key: string;
@@ -60,12 +63,6 @@ const DOMAIN_CONTRACTS = [
   { name: 'audit-event.v1', owner: 'governance', purpose: 'Append actor-attributed audit records for privileged configuration and policy changes.' },
 ];
 
-function safePart(value: string) {
-  return value.replace(/[^A-Za-z0-9_-]/g, '_');
-}
-export function tenantTable(base: string, tenantId: string) {
-  return base + '_' + safePart(tenantId);
-}
 export function userTenantTable(userId: string) {
   return 'user_tenants_' + safePart(userId);
 }
@@ -75,15 +72,6 @@ function configId(key: string) {
 export function policyId(role: string, resource: string, action: string) {
   return [safePart(role), safePart(resource), safePart(action)].join('_');
 }
-export function isValidRecordId(value: unknown): value is string {
-  return typeof value === 'string' && /^[A-Za-z0-9_-]{2,100}$/.test(value);
-}
-
-/** Shared guard for non-null, non-array JSON objects accepted at API boundaries. */
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
 /** Shared safe error boundary for route handlers. Known database errors are mapped only when a route supplies an established contract; all other failures stay generic. */
 export function apiFailure(
   cause: unknown,
@@ -95,7 +83,7 @@ export function apiFailure(
 ) {
   if (options.logLabel) console.error(options.logLabel, cause);
   if (isAppDatabaseError(cause)) {
-    const mapped = options.databaseErrors?.[cause.code];
+    const mapped = options.databaseErrors?.[cause.code] || DATABASE_FAILURES[cause.code];
     if (mapped) return error(mapped.message, mapped.status);
   }
   return error(fallbackMessage, 500);
@@ -211,6 +199,7 @@ export function isTenantSuperAdmin(membership: Record<string, any>): boolean {
 
 /** Shared school-scope predicate for server-resolved membership and record context. */
 export function hasSchoolScope(membership: Record<string, any>, schoolId: unknown): boolean {
+  if (!membership || membership.status !== 'active') return false;
   if (isTenantSuperAdmin(membership)) return true;
   if (typeof schoolId !== 'string' || !schoolId) return false;
   const allowedSchools = Array.isArray(membership.schoolIds) ? membership.schoolIds : [];
@@ -235,19 +224,24 @@ function conditionsMatch(conditions: Record<string, any> | undefined, context: R
 
 async function hasTeachingResponsibility(tenantId: string, membership: Record<string, any>, context: Record<string, any>) {
   if (!context.classId || !context.schoolId || !context.academicYearId) return false;
-  const { items } = await db.list<Record<string, any>>(tenantTable('teaching_assignments', tenantId), { limit: 200 });
+  const items = await tenantRepository(tenantId, 'teaching_assignments').complete();
   return items.some(item => item.tenantId === tenantId && item.teacherUserId === membership.userId && item.status === 'active' && item.schoolId === context.schoolId && item.classId === context.classId && item.academicYearId === context.academicYearId && (!context.subjectId || item.subjectId === context.subjectId) && (!context.termId || !item.termId || item.termId === context.termId));
 }
 
 export async function authorize(tenantId: string, membership: Record<string, any>, resource: string, action: string, context: Record<string, any> = {}) {
-  if (isTenantSuperAdmin(membership)) return true;
+  if (!membership || membership.tenantId !== tenantId || membership.status !== 'active') return false;
+  if (context.schoolId && !hasSchoolScope(membership, context.schoolId)) return false;
   const roles = [...new Set([...(Array.isArray(membership.roles) ? membership.roles : []), ...(membership.role ? [membership.role] : [])].map(String).filter(Boolean))];
   const table = tenantTable('authorization_policies', tenantId);
   const candidates = roles.flatMap(role => [policyId(role, resource, action), policyId(role, resource, '*'), policyId(role, '*', action), policyId(role, '*', '*')]);
   const policies = candidates.length ? await db.get<Record<string, any>>(table, [...new Set(candidates)], { consistent: true }) : [];
   const usable = policies.filter((policy): policy is Record<string, any> => Boolean(policy && policy.tenantId === tenantId && roles.includes(policy.role) && conditionsMatch(policy.conditions, { ...context, userId: membership.userId })));
   if (usable.some(policy => policy.effect === 'deny')) return false;
+  if (isTenantSuperAdmin(membership)) return true;
+  const registeredRoles = await tenantRepository(tenantId, 'tenant_roles').get(roles);
+  const activeRoles = new Set(registeredRoles.filter(role => role?.status === 'active').map(role => role.id));
   for (const policy of usable.filter(item => item.effect === 'allow')) {
+    if (!activeRoles.has(policy.role)) continue;
     if (policy.conditions?.requireTeachingAssignment === true && !(await hasTeachingResponsibility(tenantId, membership, context))) continue;
     return true;
   }
@@ -350,9 +344,9 @@ const routes = {
       const ids = CONFIG_DEFINITIONS.map(definition => configId(definition.key));
       const records = await db.get<Record<string, any>>(table, ids, { consistent: true });
       const missing = CONFIG_DEFINITIONS.filter((definition, index) => !records[index]).map(definition => ({ id: configId(definition.key), tenantId: access.tenantId, key: definition.key, category: definition.category, value: definition.defaultValue, version: 1, updatedAt: new Date().toISOString(), updatedBy: 'system-default' }));
-      if (missing.length) await Promise.all(missing.map(record => db.tx.add(table, [record])));
+      // Return defaults without mutating records in a read request.
       const complete = await db.get<Record<string, any>>(table, ids, { consistent: true });
-      return json({ definitions: CONFIG_DEFINITIONS, settings: complete.filter(Boolean) });
+      return json({ definitions: CONFIG_DEFINITIONS, settings: [...complete.filter(Boolean), ...missing] });
     },
   ],
   'PUT /api/platform/configuration/:key': [

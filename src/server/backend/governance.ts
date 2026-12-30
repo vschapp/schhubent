@@ -9,7 +9,9 @@ import {
   isTenantSuperAdmin,
   isRecord,
   userTenantTable,
+  hasSchoolScope,
 } from './platform';
+import { tenantRepository } from './repository';
 
 const now = () => new Date().toISOString();
 const NODE_TYPES = ['organisation', 'school', 'educational_level', 'campus', 'branch', 'department', 'unit', 'location'] as const;
@@ -68,20 +70,35 @@ export const governanceRoutes = {
     if (!root) {
       const [tenant] = await db.get<Record<string, any>>('tenants', [a.tenantId!], { consistent: true });
       const timestamp = now();
-      await db.tx.add(nodeTable(a.tenantId!), [{ id: 'root', tenantId: a.tenantId, type: 'organisation', name: tenant?.name || 'Organisation', parentId: null, schoolId: null, code: '', metadata: {}, status: 'active', version: 1, createdAt: timestamp, createdBy: 'system-backfill', updatedAt: timestamp, updatedBy: 'system-backfill' }]);
+      await db.transact([
+        db.tx.add(nodeTable(a.tenantId!), [{ id: 'root', tenantId: a.tenantId, type: 'organisation', name: tenant?.name || 'Organisation', parentId: null, schoolId: null, code: '', metadata: {}, status: 'active', version: 1, createdAt: timestamp, createdBy: ctx.user.userId, updatedAt: timestamp, updatedBy: ctx.user.userId }]),
+        db.tx.add(tenantTable('audit_events', a.tenantId), [auditRecord(a.tenantId, ctx.user.userId, 'organisation.root.backfilled', 'root', {})]),
+        db.tx.add(tenantTable('domain_events', a.tenantId), [domainEvent(a.tenantId, ctx.user.userId, 'organisation.root.backfilled', 'organisation-node', 'root', {}, crypto.randomUUID(), timestamp)]),
+      ]);
     }
-    const existingNodes = await db.list<Record<string, any>>(nodeTable(a.tenantId!), { limit: 200 });
-    const schoolPage = await db.list<Record<string, any>>(tenantTable('schools', a.tenantId!), { limit: 100 });
-    const linkedSchools = new Set(existingNodes.items.filter(item => item.type === 'school' && item.status === 'active').map(item => item.schoolId));
-    const unlinkedSchools = schoolPage.items.filter(school => school.tenantId === a.tenantId && school.status === 'active' && !linkedSchools.has(school.id));
+    const existingNodes = await tenantRepository(a.tenantId, 'organisation_nodes').complete();
+    const schoolPage = await tenantRepository(a.tenantId, 'schools').complete();
+    const linkedSchools = new Set(existingNodes.filter(item => item.type === 'school' && item.status === 'active').map(item => item.schoolId));
+    const unlinkedSchools = schoolPage.filter(school => school.status === 'active' && hasSchoolScope(a.membership, school.id) && !linkedSchools.has(school.id));
     for (const school of unlinkedSchools) {
       const timestamp = now();
-      await db.tx.add(nodeTable(a.tenantId!), [{ id: 'school_' + school.id, tenantId: a.tenantId, type: 'school', name: school.name, parentId: 'root', schoolId: school.id, code: '', metadata: {}, status: 'active', version: 1, createdAt: timestamp, createdBy: 'system-backfill', updatedAt: timestamp, updatedBy: 'system-backfill' }]);
+      const id = 'school_' + school.id;
+      await db.transact([
+        db.tx.add(nodeTable(a.tenantId!), [{ id, tenantId: a.tenantId, type: 'school', name: school.name, parentId: 'root', schoolId: school.id, code: '', metadata: {}, status: 'active', version: 1, createdAt: timestamp, createdBy: ctx.user.userId, updatedAt: timestamp, updatedBy: ctx.user.userId }]),
+        db.tx.add(tenantTable('audit_events', a.tenantId), [auditRecord(a.tenantId, ctx.user.userId, 'organisation.school.backfilled', id, { schoolId: school.id })]),
+        db.tx.add(tenantTable('domain_events', a.tenantId), [domainEvent(a.tenantId, ctx.user.userId, 'organisation.school.backfilled', 'organisation-node', id, { schoolId: school.id }, crypto.randomUUID(), timestamp)]),
+      ]);
     }
     const limit = ctx.query.limit === undefined ? 100 : Number(ctx.query.limit);
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) return error('limit must be an integer from 1 to 100', 400);
     const page = await db.list<Record<string, any>>(nodeTable(a.tenantId!), { limit, ...(ctx.query.nextToken ? { nextToken: ctx.query.nextToken } : {}) });
-    return json({ items: page.items.filter(item => item.tenantId === a.tenantId && item.status === 'active' && (!ctx.query.parentId || item.parentId === ctx.query.parentId)), nextToken: page.nextToken || null });
+    const visible = [];
+    for (const item of page.items) {
+      if (item.tenantId !== a.tenantId || item.status !== 'active' || (ctx.query.parentId && item.parentId !== ctx.query.parentId)) continue;
+      if (item.schoolId && !hasSchoolScope(a.membership, item.schoolId)) continue;
+      if (await allowed(a.tenantId, a.membership, 'organisation-node', 'read', { schoolId: item.schoolId || undefined })) visible.push(item);
+    }
+    return json({ items: visible, nextToken: page.nextToken || null });
   }],
   'POST /api/platform/organisation-nodes': [requireAuth(), async (ctx: any) => {
     const a = await access(ctx); if (a.response) return a.response;

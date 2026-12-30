@@ -20,6 +20,7 @@ type AdmissionRecord = {
   studentId: string | null; ownerUserId: string; attributes: Record<string, unknown>;
   version: number; createdAt: string; createdBy: string; updatedAt: string; updatedBy: string;
 };
+import { requestFingerprint, receiptMatches } from '@/server/database-contracts';
 const now = () => new Date().toISOString();
 const validId = isValidRecordId;
 const applicationTable = (tenantId: string) => tenantTable('admission_applications', tenantId);
@@ -129,9 +130,7 @@ const decisionForStatus: Partial<Record<AdmissionStatus, string>> = {
   waitlisted: 'waitlist', offered: 'offer', accepted: 'accept_offer',
   rejected: 'reject', withdrawn: 'withdraw_offer',
 };
-function fingerprint(value: Record<string, unknown>) {
-  return JSON.stringify(value);
-}
+const fingerprint = requestFingerprint;
 
 export const admissionsRoutes = {
   'GET /api/admissions': [requireAuth(), async (ctx: any) => {
@@ -177,8 +176,9 @@ export const admissionsRoutes = {
       const requestFingerprint = fingerprint(input);
       const [savedReceipt] = await db.get<Record<string, any>>(receiptTable(access.tenantId!), [input.requestId], { consistent: true });
       if (savedReceipt) {
-        if (savedReceipt.createdBy !== ctx.user.userId || savedReceipt.fingerprint !== requestFingerprint) return error('This requestId is already associated with a different application request.', 409);
+        if (!receiptMatches(savedReceipt, access.tenantId, ctx.user.userId, requestFingerprint)) return error('This requestId is already associated with a different application request.', 409);
         const existing = await loadApplication(access.tenantId!, String(savedReceipt.applicationId));
+        if (existing && !(await authorizeRecord(access.tenantId, access.membership, 'admission-application', 'read', existing))) return error('Permission denied for this admissions scope.', 403);
         if (!existing) return error('The original application outcome is unresolved. Contact the administrator before retrying.', 503);
         return json({ application: existing, alreadyCreated: true });
       }
@@ -214,9 +214,9 @@ export const admissionsRoutes = {
       } catch (cause) {
         if (isAppDatabaseError(cause) && ['AppDatabaseDuplicateId','AppDatabaseUnknownOutcome'].includes(cause.code)) {
           const [receiptAfter] = await db.get<Record<string, any>>(receiptTable(access.tenantId!), [input.requestId], { consistent: true });
-          if (receiptAfter && receiptAfter.createdBy === ctx.user.userId && receiptAfter.fingerprint === requestFingerprint) {
+          if (receiptAfter && receiptMatches(receiptAfter, access.tenantId, ctx.user.userId, requestFingerprint)) {
             const replay = await loadApplication(access.tenantId!, String(receiptAfter.applicationId));
-            if (replay) return json({ application: replay, alreadyCreated: true });
+            if (replay && await authorizeRecord(access.tenantId, access.membership, 'admission-application', 'read', replay)) return json({ application: replay, alreadyCreated: true });
           }
         }
         throw cause;

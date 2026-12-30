@@ -224,7 +224,11 @@ export const studentRoutes = {
         const intentTable = tenantTable('student_registration_intents', access.tenantId);
         const [intent] = await db.get<Record<string, any>>(intentTable, [intentId], { consistent: true });
         if (!intent || intent.id !== intentId || intent.tenantId !== access.tenantId || intent.createdBy !== ctx.user.userId) return error('Student registration intent not found.', 404);
-        if (intent.status === 'completed') return json({ studentId: intent.studentId, studentNumber: intent.studentNumber, alreadyCompleted: true });
+        if (intent.status === 'completed') {
+          const existing = await loadStudent(access.tenantId, String(intent.studentId));
+          if (!existing || !(await authorizeRecord(access.tenantId, access.membership, 'student', 'read', existing))) return error('Student not found.', 404);
+          return json({ studentId: intent.studentId, studentNumber: intent.studentNumber, alreadyCompleted: true });
+        }
         if (intent.status !== 'issued' || typeof intent.expiresAt !== 'string' || Date.parse(intent.expiresAt) <= Date.now()) return error('Student registration intent has expired or is no longer usable.', 410);
         if (!isRecord(intent.profile)) return error('Student registration intent is incomplete. Start a new registration.', 409);
         const profile = intent.profile as Record<string, any>;

@@ -32,3 +32,6 @@ use the editor.
 ## Project rules
 - Imported School Hub backend lives in src/server/backend and runs through src/server/appdeploy-sdk.ts (AppDeploy SDK shim over Supabase `app_documents` + `app_transact` RPC + `app-files` bucket), served by src/routes/api/$.ts. Why: preserves the original business logic unchanged.
 - Imported screens live in src/legacy and call /api via src/lib/appdeploy-client.ts with the Supabase session token. Why: drop-in replacement for @appdeploy/client.
+- Shared database contracts live in src/server/database-contracts.ts and tenantRepository wraps the existing SDK; use these for validation, bounded complete reads and transaction guards to avoid extra connections or divergent contracts.
+- Authorization remains in platform.ts; active tenant membership and school scope precede grants, and matching explicit denies precede administrator and delegated allowances, to fail closed consistently.
+- Audit/history writes are append-only through the SDK; database-owner tamper resistance must be independently verified because the SDK cannot constrain direct privileged SQL.
