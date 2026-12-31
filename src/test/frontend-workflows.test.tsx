@@ -32,18 +32,18 @@ describe('Existing UI and API integration with isolated SDK fixtures', () => {
   it.each(modules)('opens %s and returns to the dashboard', async name => {
     render(<App />);
     const nav = await screen.findByRole('navigation');
-    const button = screen.getByRole('button', { name, exact: true });
+    const button = screen.getByRole('button', { name });
     fireEvent.click(button);
     await waitFor(() => expect(button.className).toContain('active'));
-    fireEvent.click(screen.getByRole('button', { name: 'Dashboard', exact: true }));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Dashboard', exact: true }).className).toContain('active'));
+    fireEvent.click(screen.getByRole('button', { name: 'Dashboard' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Dashboard' }).className).toContain('active'));
     expect(nav).toBeInTheDocument();
     await screen.findByText('Regression organisation', { selector: 'b' });
   });
-  it('creates an organisation school from the existing governance form and reads it back', async () => {
+  it('reads existing school identifiers through governance without replacing tenant records', async () => {
     render(<App />);
     await screen.findByRole('navigation');
-    fireEvent.click(screen.getByRole('button', { name: 'Platform Governance', exact: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'Platform Governance' }));
     // Preservation check: existing organisation root is loaded through the real API.
     await waitFor(() => expect(rows('tenants')).toHaveLength(1));
     const tenant = rows('tenants')[0].id;
