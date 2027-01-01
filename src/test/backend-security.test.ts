@@ -147,6 +147,11 @@ describe('Reusable SDK, atomic history, pagination and concurrency', () => {
     ])).rejects.toThrow('Inconsistent event actor');
     expect(calls).toHaveLength(0);
   });
+  it('rejects non-string identifiers in event schemas', async () => {
+    const event = { ...domainEvent(tenant, 'actor-01', 'student.created', 'student', 'student-01', {}), actorId: 7 };
+    await expect(db.add(tenantTable('domain_events', tenant), [event])).rejects.toThrow('Invalid event contract');
+    expect(calls).toHaveLength(0);
+  });
   it('validates dates, page limits and actor-scoped retry receipts', () => {
     expect(validDate('2026-02-30')).toBe(false); expect(validDate('2028-02-29')).toBe(true);
     expect(pageSize(101)).toBeNull(); expect(pageSize(100)).toBe(100);
@@ -161,6 +166,83 @@ describe('Reusable SDK, atomic history, pagination and concurrency', () => {
   });
 });
 describe('Role assignment and cross-module reference safeguards', () => {
+  it('runs a persisted cross-module academic and people workflow through the existing APIs', async () => {
+    async function post(path: string, body: any) {
+      const response = await request(path, 'POST', body);
+      const data = await response.json();
+      expect(response.status, JSON.stringify(data)).toBe(201);
+      return data;
+    }
+    const workspace = await post('/api/platform/tenants', { name: 'Cross-module organisation' });
+    const query = '?tenantId=' + workspace.tenantId;
+    const s = (await post('/api/platform/schools' + query, { name: 'Cross-module school' })).school;
+    const academicQuery = query + '&schoolId=' + s.id;
+    const year = (await post('/api/platform/academic-catalog/academic-years' + academicQuery, { name: 'Regression year', startsOn: '2026-01-01', endsOn: '2028-12-31' })).item;
+    const klass = (await post('/api/platform/academic-catalog/classes' + academicQuery, { name: 'Regression class', code: 'RC' })).item;
+    const subject = (await post('/api/platform/academic-catalog/subjects' + academicQuery, { name: 'Regression subject', code: 'RS' })).item;
+    const scope = { schoolId: s.id, classId: klass.id, subjectId: subject.id, academicYearId: year.id };
+    await post('/api/academic/teaching-assignments' + query, { ...scope, teacherUserId: 'actor-01' });
+    const intent = await post('/api/students/registration-intents' + query, { schoolId: s.id, classId: klass.id, academicYearId: year.id, firstName: 'Regression', lastName: 'Student' });
+    const student = (await post('/api/students' + query, { registrationIntentId: intent.intentId })).student;
+    await post('/api/students/' + student.id + '/guardians' + query, { fullName: 'Regression Guardian', email: 'guardian@example.test', relationship: 'parent', isPrimary: true, canReceiveReports: true });
+    await post('/api/staff' + query, { schoolId: s.id, firstName: 'Regression', lastName: 'Teacher' });
+    const admissionBody = { schoolId: s.id, academicYearId: year.id, requestedClassId: klass.id, applicantFirstName: 'Regression', applicantLastName: 'Applicant', dateOfBirth: null, requestId: 'request-01' };
+    const application = (await post('/api/admissions' + query, admissionBody)).application;
+    const replay = await request('/api/admissions' + query, 'POST', admissionBody);
+    expect((await replay.json()).application.id).toBe(application.id);
+    expect(rows(tenantTable('admission_applications', workspace.tenantId))).toHaveLength(1);
+    await post('/api/assessments/definitions' + query, { ...scope, title: 'Regression assessment', assessmentType: 'class_test', maximumScore: 100 });
+    await post('/api/examinations/sessions' + query, { schoolId: s.id, academicYearId: year.id, name: 'Regression examination', examinationType: 'end_of_term', startsOn: '2027-06-01', endsOn: '2027-06-02' });
+    await post('/api/attendance/sessions' + query, { schoolId: s.id, classId: klass.id, academicYearId: year.id, sessionDate: new Date().toISOString().slice(0, 10) });
+    await post('/api/learning/lessons' + query, { ...scope, title: 'Regression lesson', learningObjectives: 'Verify integrated academic references', plannedFor: '2027-06-01' });
+    await post('/api/learning/assignments' + query, { ...scope, title: 'Regression assignment', instructions: 'Verify consistent academic references' });
+    const read = await request('/api/students/' + student.id + query);
+    expect((await read.json()).student.id).toBe(student.id);
+    const audit = rows(tenantTable('audit_events', workspace.tenantId));
+    expect(audit.every(event => event.actorId === 'actor-01' && event.schemaVersion === 1)).toBe(true);
+    expect(audit.filter(event => event.action === 'student.created')).toHaveLength(1);
+    expect(rows(tenantTable('domain_events', workspace.tenantId)).filter(event => event.eventType === 'student.created')).toHaveLength(1);
+  });
+  it.each([
+    ['/api/platform/events', 'domain_events', 'domain-events', 'payload'],
+    ['/api/platform/audit', 'audit_events', 'audit', 'details'],
+  ])('keeps %s school-scoped and excludes unattributed events', async (path, table, resource, attribute) => {
+    membership(); grant('allow', resource);
+    seed(tenantTable(table, tenant), [
+      { id: 'visible', tenantId: tenant, [attribute]: { schoolId: school } },
+      { id: 'foreign-school', tenantId: tenant, [attribute]: { schoolId: 'school-02' } },
+      { id: 'foreign-tenant', tenantId: 'tenant-02', [attribute]: { schoolId: school } },
+      { id: 'unattributed', tenantId: tenant },
+    ]);
+    const response = await request(path + '?tenantId=' + tenant);
+    expect(response.status).toBe(200);
+    expect((await response.json()).items.map((x: any) => x.id)).toEqual(['visible']);
+  });
+  it('keeps archived school nodes archived when governance reloads', async () => {
+    membership({ isTenantSuperAdmin: true });
+    seed(tenantTable('schools', tenant), [{ id: school, schoolId: school, tenantId: tenant, status: 'active', name: 'Existing school' }]);
+    seed(tenantTable('organisation_nodes', tenant), [{ id: 'root', tenantId: tenant, type: 'organisation', status: 'active' }, { id: 'school_' + school, tenantId: tenant, type: 'school', schoolId: school, status: 'archived' }]);
+    const response = await request('/api/platform/organisation-nodes?tenantId=' + tenant);
+    expect(response.status).toBe(200);
+    expect(rows(tenantTable('organisation_nodes', tenant)).find(x => x.id === 'school_' + school).status).toBe('archived');
+    expect(calls).toHaveLength(0);
+  });
+  it('racing governance read repairs create one root, school and paired histories', async () => {
+    membership({ isTenantSuperAdmin: true });
+    seed('tenants', [{ id: tenant, name: 'Existing organisation' }]);
+    seed(tenantTable('schools', tenant), [{ id: school, schoolId: school, tenantId: tenant, status: 'active', name: 'Existing school' }]);
+    const responses = await Promise.all([request('/api/platform/organisation-nodes?tenantId=' + tenant), request('/api/platform/organisation-nodes?tenantId=' + tenant)]);
+    expect(responses.map(x => x.status)).toEqual([200, 200]);
+    expect(rows(tenantTable('organisation_nodes', tenant))).toHaveLength(2);
+    expect(rows(tenantTable('audit_events', tenant))).toHaveLength(2);
+    expect(rows(tenantTable('domain_events', tenant))).toHaveLength(2);
+  });
+  it('read-only memberships cannot trigger hierarchy writes', async () => {
+    membership(); grant('allow', 'organisation-node');
+    seed(tenantTable('schools', tenant), [{ id: school, schoolId: school, tenantId: tenant, status: 'active', name: 'Existing school' }]);
+    const response = await request('/api/platform/organisation-nodes?tenantId=' + tenant);
+    expect(response.status).toBe(200); expect(calls).toHaveLength(0);
+  });
   it('preserves membership/index metadata and attributes writes to the actor', async () => {
     membership({ isTenantSuperAdmin: true });
     seed(tenantTable('tenant_roles', tenant), [{ id: 'role-02', tenantId: tenant, status: 'active' }]);

@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { admin, clear, seed, rows } from './backend-fixture';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { admin, clear, rows } from './backend-fixture';
+const visited = vi.hoisted(() => [] as string[]);
 vi.mock('@/integrations/supabase/client.server', () => ({ supabaseAdmin: admin }));
 vi.mock('@/lib/appdeploy-client', async () => {
   const { handler } = await import('@/server/backend/index');
   const call = async (method: string, url: string, body?: any) => {
+    visited.push(method + ' ' + url);
     const response = await handler(new Request('http://localhost:8080' + url, {
       method, headers: { authorization: 'Bearer test-session', origin: 'http://localhost:8080', 'content-type': 'application/json' },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -23,7 +25,7 @@ import App from '@/legacy/App';
 import { handler } from '@/server/backend/index';
 
 beforeEach(async () => {
-  cleanup(); clear();
+  cleanup(); clear(); visited.length = 0;
   // Creates fixture records through the real existing API, never hosted data.
   await handler(new Request('http://localhost:8080/api/platform/tenants', { method: 'POST', headers: { authorization: 'Bearer test-session', origin: 'http://localhost:8080', 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Regression organisation' }) }));
 });
@@ -33,23 +35,44 @@ describe('Existing UI and API integration with isolated SDK fixtures', () => {
     render(<App />);
     const nav = await screen.findByRole('navigation');
     const button = screen.getByRole('button', { name });
+    await waitFor(() => expect(visited.some(path => path.startsWith('GET /api/dashboard/overview'))).toBe(true));
+    const dashboardReads = visited.filter(path => path.startsWith('GET /api/dashboard/overview')).length;
     fireEvent.click(button);
-    await waitFor(() => expect(button.className).toContain('active'));
+    const endpoints: Record<string, string> = {
+      Admissions: '/api/admissions', Students: '/api/students', 'Academic Setup': '/api/platform/schools',
+      'Guardians & Parents': '/api/students', 'Staff & HR': '/api/platform/schools', Attendance: '/api/platform/schools',
+      'Lessons & Assignments': '/api/platform/schools', Timetable: '/api/platform/schools', Examinations: '/api/platform/schools',
+      'Results & Reports': '/api/platform/schools', 'System Configuration': '/api/platform/configuration',
+      'Platform Governance': '/api/platform/organisation-nodes', 'Role & Permission Management': '/api/platform/roles',
+    };
+    const endpoint = endpoints[name];
+    if (endpoint) await waitFor(() => expect(visited.some(path => path.startsWith('GET ' + endpoint))).toBe(true));
     fireEvent.click(screen.getByRole('button', { name: 'Dashboard' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Dashboard' }).className).toContain('active'));
+    await waitFor(() => expect(visited.filter(path => path.startsWith('GET /api/dashboard/overview')).length).toBeGreaterThan(dashboardReads));
     expect(nav).toBeInTheDocument();
     await screen.findByText('Regression organisation', { selector: 'b' });
   });
-  it('reads existing school identifiers through governance without replacing tenant records', async () => {
+  it('creates and archives a school through governance without replacing tenant records', async () => {
     render(<App />);
     await screen.findByRole('navigation');
     fireEvent.click(screen.getByRole('button', { name: 'Platform Governance' }));
-    // Preservation check: existing organisation root is loaded through the real API.
-    await waitFor(() => expect(rows('tenants')).toHaveLength(1));
     const tenant = rows('tenants')[0].id;
-    seed('schools_' + tenant, [{ id: 'school-01', schoolId: 'school-01', tenantId: tenant, name: 'Existing school', status: 'active' }]);
-    const response = await handler(new Request('http://localhost:8080/api/platform/schools?tenantId=' + tenant, { headers: { authorization: 'Bearer test-session' } }));
-    expect((await response.json()).items[0].id).toBe('school-01');
+    const add = await screen.findByRole('button', { name: 'Add node' });
+    const form = add.closest('form');
+    if (!form) throw new Error('Organisation form was not found');
+    fireEvent.change(within(form).getAllByRole('combobox')[0] as HTMLElement, { target: { value: 'school' } });
+    fireEvent.change(within(form).getAllByRole('combobox')[1] as HTMLElement, { target: { value: '__new' } });
+    fireEvent.change(screen.getByPlaceholderText('New school name'), { target: { value: 'Regression school' } });
+    fireEvent.click(add);
+    await screen.findByText('Regression school', { selector: 'b' });
+    const school = rows('schools_' + tenant)[0];
+    expect(school.schoolId).toBe(school.id);
+    expect(rows('organisation_nodes_' + tenant).find(x => x.schoolId === school.id).id).toBe('school_' + school.id);
+    fireEvent.click(screen.getByRole('button', { name: 'Archive' }));
+    await waitFor(() => expect(rows('organisation_nodes_' + tenant).find(x => x.schoolId === school.id).status).toBe('archived'));
+    fireEvent.click(screen.getByRole('button', { name: /^Refresh$/ }));
+    await waitFor(() => expect(screen.queryByText('Regression school', { selector: 'b' })).toBeNull());
+    expect(rows('schools_' + tenant)[0].status).toBe('active');
     expect(rows('tenants')[0].id).toBe(tenant);
   });
 });

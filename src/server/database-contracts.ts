@@ -75,7 +75,8 @@ export function validateOperations(ops: TransactionOperation[]) {
       }
       if (op.op === 'add' && /^(audit_events|domain_events)_/.test(op.collection)) {
         const audit = op.collection.startsWith('audit_events_');
-        if (!record['id'] || !record['tenantId'] || !record['actorId'] || record['schemaVersion'] !== 1 ||
+        const stringFields = ['id', 'tenantId', 'actorId', ...(audit ? ['action', 'resource'] : ['eventType', 'aggregateType', 'aggregateId'])];
+        if (stringFields.some(key => typeof record[key] !== 'string' || !record[key]) || record['schemaVersion'] !== 1 ||
           typeof record['occurredAt'] !== 'string' || !Number.isFinite(Date.parse(record['occurredAt'])) ||
           (audit ? !record['action'] || !record['resource'] || !isRecord(record['details']) :
             !record['eventType'] || !record['aggregateType'] || !record['aggregateId'] || !isRecord(record['payload']))) {

@@ -208,6 +208,14 @@ export function hasSchoolScope(membership: Record<string, any>, schoolId: unknow
   return delegations.some((grant: any) => Array.isArray(grant.schoolIds) && grant.schoolIds.includes(schoolId) && typeof grant.expiresAt === 'string' && Date.parse(grant.expiresAt) > Date.now());
 }
 
+/** Events without school attribution are tenant-wide; do not disclose them to school-limited members. */
+export function hasEventSchoolScope(membership: Record<string, any>, event: Record<string, any>): boolean {
+  if (membership.status !== 'active' || event.tenantId !== membership.tenantId) return false;
+  const schoolId = event.payload?.schoolId || event.details?.schoolId;
+  if (typeof schoolId === 'string') return hasSchoolScope(membership, schoolId);
+  return isTenantSuperAdmin(membership) || (Array.isArray(membership.schoolIds) && membership.schoolIds.includes('*'));
+}
+
 function conditionsMatch(conditions: Record<string, any> | undefined, context: Record<string, any>) {
   if (!conditions) return true;
   const dimensions: Record<string, string> = { schoolId: 'schoolIds', classId: 'classIds', subjectId: 'subjectIds', academicYearId: 'academicYearIds', termId: 'termIds' };
@@ -235,7 +243,7 @@ export async function authorize(tenantId: string, membership: Record<string, any
   const table = tenantTable('authorization_policies', tenantId);
   const candidates = roles.flatMap(role => [policyId(role, resource, action), policyId(role, resource, '*'), policyId(role, '*', action), policyId(role, '*', '*')]);
   const policies = candidates.length ? await db.get<Record<string, any>>(table, [...new Set(candidates)], { consistent: true }) : [];
-  const usable = policies.filter((policy): policy is Record<string, any> => Boolean(policy && policy.tenantId === tenantId && roles.includes(policy.role) && conditionsMatch(policy.conditions, { ...context, userId: membership.userId })));
+  const usable = policies.filter((policy): policy is Record<string, any> => Boolean(policy && policy.tenantId === tenantId && roles.includes(policy.role) && [resource, '*'].includes(policy.resource) && [action, '*'].includes(policy.action) && conditionsMatch(policy.conditions, { ...context, userId: membership.userId })));
   if (usable.some(policy => policy.effect === 'deny')) return false;
   if (isTenantSuperAdmin(membership)) return true;
   const registeredRoles = await tenantRepository(tenantId, 'tenant_roles').get(roles);
@@ -488,7 +496,11 @@ const routes = {
       if (access.response !== null) return access.response;
       if (!(await authorize(access.tenantId!, access.membership!, 'domain-events', 'read'))) return error('Permission denied', 403);
       const { items } = await db.list<Record<string, any>>(tenantTable('domain_events', access.tenantId!), { limit: 100 });
-      return json({ items });
+      const visible = [];
+      for (const event of items) {
+        if (hasEventSchoolScope(access.membership, event) && await authorize(access.tenantId, access.membership, 'domain-events', 'read', { schoolId: event.payload?.schoolId })) visible.push(event);
+      }
+      return json({ items: visible });
     },
   ],
 };

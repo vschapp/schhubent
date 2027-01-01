@@ -35,3 +35,4 @@ use the editor.
 - Shared database contracts live in src/server/database-contracts.ts and tenantRepository wraps the existing SDK; use these for validation, bounded complete reads and transaction guards to avoid extra connections or divergent contracts.
 - Authorization remains in platform.ts; active tenant membership and school scope precede grants, and matching explicit denies precede administrator and delegated allowances, to fail closed consistently.
 - Audit/history writes are append-only through the SDK; database-owner tamper resistance must be independently verified because the SDK cannot constrain direct privileged SQL.
+- Audit and event readers share school-scope checks and suppress unattributed tenant-wide events for school-limited members; this prevents cross-module history views from bypassing record isolation.

@@ -1,6 +1,6 @@
 // @ts-nocheck -- imported School Hub source, kept as-is
 import { db, error, json, requireAuth } from '@/server/appdeploy-sdk';
-import { authorize, authorizeRecord, hasSchoolScope, tenantAccessFromRequest, tenantTable } from './platform';
+import { authorize, authorizeRecord, hasSchoolScope, hasEventSchoolScope, tenantAccessFromRequest, tenantTable } from './platform';
 import { tenantRepository } from './repository';
 type Row = Record<string, any>;
 async function listTenantRows(tenantId: string, table: string, maximum = 2000): Promise<{ items: Row[]; truncated: boolean }> {
@@ -40,7 +40,9 @@ export const dashboardRoutes = {
       let recentActivity: Row[] = [];
       if (await authorize(access.tenantId, access.membership, 'domain-events', 'read')) {
         const events = await listTenantRows(access.tenantId, 'domain_events', 500);
-        recentActivity = events.items.filter(event => access.membership.isTenantSuperAdmin === true || (typeof event.payload?.schoolId === 'string' && hasSchoolScope(access.membership, event.payload.schoolId)))
+        const visibleEvents = [];
+        for (const event of events.items) if (hasEventSchoolScope(access.membership, event) && await authorize(access.tenantId, access.membership, 'domain-events', 'read', { schoolId: event.payload?.schoolId })) visibleEvents.push(event);
+        recentActivity = visibleEvents
           .sort((left, right) => String(right.occurredAt || '').localeCompare(String(left.occurredAt || ''))).slice(0, 8)
           .map(event => ({ id: event.id, eventType: event.eventType, aggregateType: event.aggregateType, occurredAt: event.occurredAt }));
       }
